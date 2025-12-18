@@ -24,6 +24,10 @@ def parse_args():
     parser.add_argument('--wiki', type=int, default=1, help="Number of days of Wikipedia data to process (0 to skip)")
     parser.add_argument('--mediacloud', type=int, default=1, help="Number of days of MediaCloud data to process (0 to skip)")
     args = parser.parse_args()
+    
+    if args.wiki < 0 or args.mediacloud < 0:
+        raise ValueError("wiki and mediacloud values must be zero or positive integers")
+
     return args.wiki, args.mediacloud
 
 def get_mediacloud_data_for_date(target_date, writer):
