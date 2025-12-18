@@ -1,3 +1,15 @@
+"""
+This file handles late-stage aggregation for Wayback seed processing.
+
+At this point in the pipeline, URL-level data has already been processed,
+cleaned, and enriched with features. The logic here groups and aggregates
+that data to produce higher-level summaries that are easier to analyze
+and store downstream.
+
+In short, this step condenses large Spark DataFrames into summary views
+that help understand coverage and prioritization patterns before results
+are written out by writer components.
+"""
 import os
 import sys
 import time
@@ -54,7 +66,8 @@ def create_summary(processed_df: DataFrame, parquet_path: str, output_dir: str):
                 spam_count_row = model_df.select(spark_sum(col("is_spam").cast("int"))).first()
                 spam_count = spam_count_row[0] if spam_count_row else 0
                 non_spam_count = total_urls - spam_count
-
+                
+                # Compute high-level summary statistics used in the final report
                 overall_stats_df = model_df.agg(
                     spark_avg("score").alias("avg_score"),
                     spark_avg("confidence").alias("avg_confidence"),
