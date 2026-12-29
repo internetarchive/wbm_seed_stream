@@ -1,4 +1,3 @@
-from pyspark.sql import SparkSession
 import os
 import sys
 import logging
@@ -174,6 +173,8 @@ class SparkConfig:
     ]
 
 def get_spark_session(app_name="sentinel", master="local[*]", job_description=None):
+    from pyspark.sql import SparkSession
+
     final_app_name = job_description if job_description else app_name
 
     builder = SparkSession.builder \

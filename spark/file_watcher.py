@@ -24,6 +24,22 @@ from testing.profiler_integration import set_active_profiler
 
 logger = logging.getLogger(__name__)
 
+
+def _validate_tsv(path):
+    """Check the two unquoted fields expected by the Spark reader before moving the file."""
+    has_rows = False
+    with open(path, encoding="utf-8-sig") as source:
+        for line_number, line in enumerate(source, 1):
+            if not line.strip() and "\t" not in line:
+                continue
+            fields = line.split("\t", 2)
+            if len(fields) != 2 or not fields[0].strip() or not fields[1].strip():
+                raise ValueError(f"Malformed TSV at line {line_number}: expected timestamp<TAB>URL")
+            has_rows = True
+    if not has_rows:
+        raise ValueError("TSV file is empty")
+
+
 class FileWatcher:
     def __init__(self, watch_directory=None, output_base_directory=None):
         self.watch_directory = watch_directory or SparkConfig.WATCH_DIRECTORY
@@ -71,19 +87,52 @@ class FileWatcher:
             logger.warning(f"File not found, likely already processed: {original_input_file_path}")
             return
 
-        if self._should_recreate_zip():
-            logger.info("Code modules have changed. Recreating spark_modules.zip...")
-            self._create_spark_zip()
+        input_filename = os.path.basename(original_input_file_path)
+        profiler = None
+        try:
+            if not os.path.isfile(SparkConfig.SPARK_JOB_PATH):
+                raise FileNotFoundError(f"Spark job script not found: {SparkConfig.SPARK_JOB_PATH}")
+            logger.info("Processing file: %s", original_input_file_path)
+            _validate_tsv(original_input_file_path)
 
-        logger.info(f"Processing file: {original_input_file_path}")
-        timestamp_str = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        job_output_base_dir = os.path.join(self.output_base_directory, timestamp_str)
-        os.makedirs(job_output_base_dir, exist_ok=True)
+            if self._should_recreate_zip():
+                logger.info("Code modules have changed. Recreating spark_modules.zip...")
+                self._create_spark_zip()
 
-        profiler = create_profiler_for_job(job_output_base_dir)
-        profiler.start_monitoring()
-        set_active_profiler(profiler)
+            timestamp_str = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            job_output_base_dir = os.path.join(self.output_base_directory, timestamp_str)
+            os.makedirs(job_output_base_dir, exist_ok=True)
+            profiler = create_profiler_for_job(job_output_base_dir)
+            profiler.start_monitoring()
+            set_active_profiler(profiler)
+            self._process_file(original_input_file_path, job_output_base_dir, profiler)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            if isinstance(exc, subprocess.TimeoutExpired):
+                reason = f"timed out after {exc.timeout} seconds"
+            else:
+                reason = f"failed with exit code {exc.returncode}"
+            stderr = exc.stderr or ""
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode("utf-8", errors="replace")
+            message = f"Spark job for {input_filename} {reason}"
+            if stderr.strip():
+                message += f": {stderr.strip()[-2000:]}"
+            logger.error(message)
+            if profiler is not None:
+                profiler.log_process_event("spark_job_error", message)
+        except Exception as exc:
+            message = f"Failed to process {original_input_file_path}: {exc}"
+            logger.exception(message)
+            if profiler is not None:
+                profiler.log_process_event("error", message)
+        else:
+            profiler.log_process_event("job_completed", f"Job processing completed for {input_filename}")
+        finally:
+            if profiler is not None:
+                set_active_profiler(None)
+                profiler.stop_monitoring()
 
+    def _process_file(self, original_input_file_path, job_output_base_dir, profiler):
         input_filename = os.path.basename(original_input_file_path)
         profiler.log_process_event("file_detected", f"TSV file detected: {input_filename}")
 
@@ -104,13 +153,8 @@ class FileWatcher:
 
         spark_output_path = job_output_root_dir
 
-        if not os.path.exists(SparkConfig.SPARK_JOB_PATH):
-            return
-
         if not os.path.exists(current_input_file_path):
-            profiler.log_process_event("error", "Input file missing after move")
-            profiler.stop_monitoring()
-            return
+            raise FileNotFoundError(f"Input file missing after move: {current_input_file_path}")
 
         profiler.log_process_event("spark_setup_start", "Setting up Spark environment")
         setup_spark_environment()
@@ -134,39 +178,25 @@ class FileWatcher:
             spark_output_path
         ])
 
-        try:
-            env = os.environ.copy()
-            env.update(SparkConfig.ENVIRONMENT_VARIABLES)
+        env = os.environ.copy()
+        env.update(SparkConfig.ENVIRONMENT_VARIABLES)
+        logger.info("Submitting Spark job for %s", current_input_file_path)
+        profiler.log_process_event("spark_job_start", f"Spark job started for {input_filename}")
+        subprocess.run(
+            spark_submit_command,
+            check=True,
+            env=env,
+            text=True,
+            timeout=SparkConfig.SUBPROCESS_TIMEOUT,
+            stderr=subprocess.PIPE
+        )
+        profiler.log_process_event("spark_job_end", f"Spark job completed for {input_filename}")
 
-            print(f"Spark job submitted for {input_filename}")
-            profiler.log_process_event("spark_job_start", f"Spark job started for {input_filename}")
-
-            subprocess.run(
-                spark_submit_command,
-                check=True,
-                env=env,
-                text=True,
-                timeout=SparkConfig.SUBPROCESS_TIMEOUT,
-                stderr=subprocess.PIPE
-            )
-
-            profiler.log_process_event("spark_job_end", f"Spark job completed for {input_filename}")
-
-            if SparkConfig.WRITE_TSV and SparkConfig.WRITE_PARQUET and job_output_tsv_dir:
-                profiler.log_process_event("tsv_conversion_start", "Starting parquet to TSV conversion")
-                tsv_output_file_path = os.path.join(job_output_tsv_dir, "data.tsv")
-                convert_parquet_to_tsv(spark_output_path, tsv_output_file_path)
-                profiler.log_process_event("tsv_conversion_end", "TSV conversion completed")
-
-        except subprocess.CalledProcessError as e:
-            logger.error(f"Spark job failed: {e.stderr}")
-            profiler.log_process_event("spark_job_error", f"Spark job failed: {str(e)}")
-        except Exception as e:
-            logger.error(f"Unexpected error: {e}")
-            profiler.log_process_event("error", f"Unexpected error: {str(e)}")
-        finally:
-            profiler.log_process_event("job_completed", f"Job processing completed for {input_filename}")
-            profiler.stop_monitoring()
+        if SparkConfig.WRITE_TSV and SparkConfig.WRITE_PARQUET and job_output_tsv_dir:
+            profiler.log_process_event("tsv_conversion_start", "Starting parquet to TSV conversion")
+            tsv_output_file_path = os.path.join(job_output_tsv_dir, "data.tsv")
+            convert_parquet_to_tsv(spark_output_path, tsv_output_file_path)
+            profiler.log_process_event("tsv_conversion_end", "TSV conversion completed")
 
     def start(self):
         event_handler = FileEventHandler(self._trigger_spark_job)
